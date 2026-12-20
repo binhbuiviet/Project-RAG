@@ -1,0 +1,8 @@
+# Allowlist: send nothing to the build except what the image needs.
+# Anything new (e.g. .env or another secrets file) stays out unless it is added here on purpose.
+*
+!requirements.txt
+!main.py
+!ask.py
+!kb_sync/
+**/__pycache__
