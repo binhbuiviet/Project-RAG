@@ -4,10 +4,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from google.genai import errors
+from google.genai import errors, types
 
 from kb_sync.file_search import (
+    LIST_PAGE_SIZE,
     RETRY_ATTEMPTS,
+    StoredDocument,
     StoreNotFoundError,
     UploadError,
     UploadSummary,
@@ -15,6 +17,7 @@ from kb_sync.file_search import (
     count_documents,
     get_or_create_store,
     make_client,
+    read_store_state,
     sha256_file,
     upload_all,
     upload_document,
@@ -247,3 +250,61 @@ def test_upload_all_skips_a_failed_file_and_keeps_going(tmp_path: Path) -> None:
     summary = upload_all(client, "fileSearchStores/s", scraped_files(tmp_path, [10, 10, 10]), pause_seconds=0)
     assert summary == UploadSummary(uploaded=1, chunks=1, failed=2)
     assert client.uploaded_files == ["1.md", "2.md", "3.md"]  # the failures did not stop the loop
+
+
+# --- read_store_state --------------------------------------------------------------------
+
+
+def document(name: str, article_id: str | None, content_hash: str = "h", created: str = "2026-12-20T10:00:00Z",
+             state: str = "STATE_ACTIVE") -> types.Document:
+    """A real SDK Document, shaped like documents.list returns it."""
+    metadata = [{"key": "content_hash", "string_value": content_hash}]
+    if article_id is not None:
+        metadata.append({"key": "article_id", "string_value": article_id})
+    return types.Document.model_validate(
+        {"name": name, "state": state, "create_time": created, "custom_metadata": metadata}
+    )
+
+
+class FakeDocumentsClient:
+    """client.file_search_stores.documents.list returns the given documents (as the pager would)."""
+
+    def __init__(self, docs: list[types.Document]) -> None:
+        self.docs = docs
+        self.list_calls: list[dict] = []
+        self.file_search_stores = SimpleNamespace(documents=SimpleNamespace(list=self._list))
+
+    def _list(self, *, parent: str, config: dict) -> list[types.Document]:
+        self.list_calls.append({"parent": parent, "config": config})
+        return self.docs
+
+
+def test_state_maps_article_id_to_document_and_hash() -> None:
+    client = FakeDocumentsClient([document("docs/a", "11", "hash-a"), document("docs/b", "22", "hash-b")])
+    state = read_store_state(client, "fileSearchStores/s")
+    assert state.documents == {11: StoredDocument("docs/a", "hash-a"), 22: StoredDocument("docs/b", "hash-b")}
+    assert state.extras == []
+    assert client.list_calls == [{"parent": "fileSearchStores/s", "config": {"page_size": LIST_PAGE_SIZE}}]
+
+
+def test_duplicate_keeps_the_newest_whatever_the_listing_order() -> None:
+    old = document("docs/old", "11", "hash-old", created="2026-12-19T10:00:00Z")
+    new = document("docs/new", "11", "hash-new", created="2026-12-20T10:00:00Z")
+    for listing in ([old, new], [new, old]):
+        state = read_store_state(FakeDocumentsClient(listing), "fileSearchStores/s")
+        assert state.documents == {11: StoredDocument("docs/new", "hash-new")}
+        assert state.extras == ["docs/old"]
+
+
+def test_failed_document_is_an_extra_and_its_article_counts_as_missing() -> None:
+    failed = document("docs/failed", "11", created="2026-12-20T12:00:00Z", state="STATE_FAILED")
+    state = read_store_state(FakeDocumentsClient([failed]), "fileSearchStores/s")
+    assert state.documents == {}  # so the delta will upload this article again
+    assert state.extras == ["docs/failed"]
+
+
+def test_documents_without_our_metadata_are_left_alone() -> None:
+    docs = [document("docs/manual", None), document("docs/odd", "not-a-number")]
+    state = read_store_state(FakeDocumentsClient(docs), "fileSearchStores/s")
+    assert state.documents == {}
+    assert state.extras == []  # never marked for deletion: this job did not create them

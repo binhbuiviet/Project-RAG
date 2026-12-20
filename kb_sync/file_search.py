@@ -4,6 +4,7 @@ Run it on its own with:
     python -m kb_sync.file_search                 # show (or create) the store
     python -m kb_sync.file_search --upload-one    # test: upload 1 article, list it, delete it
     python -m kb_sync.file_search --upload-all    # scrape, then upload every article (empty store only)
+    python -m kb_sync.file_search --state         # show which articles the store holds
 """
 
 import hashlib
@@ -29,6 +30,7 @@ UPLOAD_TIMEOUT_SECONDS = 300  # never wait forever for one document
 UPLOAD_PAUSE_SECONDS = 1.0  # be gentle with the rate limit between two uploads
 RETRY_ATTEMPTS = 5  # first try + 4 retries
 RETRY_INITIAL_DELAY = 5.0  # waits ~5, 10, 20, 40 s: together they outlast a per-minute quota
+LIST_PAGE_SIZE = 20  # documents per page when listing: the API maximum (its default is 10)
 
 
 class StoreNotFoundError(Exception):
@@ -44,6 +46,18 @@ class UploadSummary:
     uploaded: int
     chunks: int  # an estimate: the API does not report how many chunks it made
     failed: int
+
+
+@dataclass(frozen=True)
+class StoredDocument:
+    name: str  # e.g. fileSearchStores/<store>/documents/<id>, needed to delete it
+    content_hash: str  # SHA-256 of the Markdown we uploaded, compared to spot changes
+
+
+@dataclass(frozen=True)
+class StoreState:
+    documents: dict[int, StoredDocument]  # one per article id: the newest usable document
+    extras: list[str]  # older duplicates and failed documents: to delete (segment 15)
 
 
 def make_client(api_key: str) -> genai.Client:
@@ -172,6 +186,48 @@ def upload_all(
     return UploadSummary(uploaded, chunks, failed)
 
 
+def read_store_state(client: genai.Client, store_name: str) -> StoreState:
+    """List every document (all pages) and map article id -> its newest usable document.
+
+    Duplicates can appear if a run crashes between uploading a new version and deleting the
+    old one; failed documents can never be searched. Both go to `extras`. Documents without
+    our metadata were not made by this job, so they are only logged, never marked for deletion.
+    """
+    newest: dict[int, tuple[float, StoredDocument]] = {}  # article id -> (created, document)
+    extras: list[str] = []
+    foreign = 0
+    pager = client.file_search_stores.documents.list(
+        parent=store_name, config={"page_size": LIST_PAGE_SIZE}
+    )
+    for doc in pager:  # the pager fetches the next page by itself
+        metadata = {item.key: item.string_value for item in doc.custom_metadata or []}
+        article_id, content_hash = metadata.get("article_id") or "", metadata.get("content_hash")
+        if not article_id.isdigit() or not content_hash:
+            foreign += 1
+            logger.warning("Leaving %s alone: it has no article_id/content_hash metadata", doc.name)
+            continue
+        if doc.state == types.DocumentState.STATE_FAILED:
+            extras.append(doc.name)
+            continue
+        key = int(article_id)
+        created = doc.create_time.timestamp() if doc.create_time else 0.0
+        candidate = (created, StoredDocument(doc.name, content_hash))
+        if key not in newest:
+            newest[key] = candidate
+            continue
+        # A duplicate: keep the newer document, mark the older one for deletion.
+        older, newer = sorted([newest[key], candidate], key=lambda pair: pair[0])
+        extras.append(older[1].name)
+        newest[key] = newer
+
+    documents = {article_id: doc for article_id, (_, doc) in newest.items()}
+    logger.info(
+        "Store holds %d articles; %d extra documents to delete; %d documents without our metadata",
+        len(documents), len(extras), foreign,
+    )
+    return StoreState(documents, extras)
+
+
 def _upload_all_command(client: genai.Client, store_name: str, cfg: Config) -> None:
     """Segment 11: fill an empty store. Refuses a non-empty one, which would get duplicates."""
     existing = count_documents(client, store_name)
@@ -222,3 +278,7 @@ if __name__ == "__main__":
         _upload_one_demo(client, store_name, cfg)
     elif "--upload-all" in sys.argv:
         _upload_all_command(client, store_name, cfg)
+    elif "--state" in sys.argv:
+        state = read_store_state(client, store_name)
+        for article_id, doc in list(state.documents.items())[:3]:
+            logger.info("Article %d -> %s (hash %s...)", article_id, doc.name, doc.content_hash[:12])
