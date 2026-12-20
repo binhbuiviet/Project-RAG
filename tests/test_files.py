@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from kb_sync.files import article_filename, build_document, write_article
+from kb_sync.files import article_filename, build_document, remove_stale_files, write_article
 from kb_sync.zendesk import Article
 
 BASE = "https://support.optisigns.com/hc/en-us/articles/"
@@ -54,3 +54,18 @@ def test_write_article_uses_utf8_and_lf_only(tmp_path: Path) -> None:
     data = path.read_bytes()
     assert b"\r\n" not in data  # no Windows line endings
     assert "We’ll test".encode("utf-8") in data  # curly quote stored as UTF-8
+
+
+def test_remove_stale_files_only_touches_unlisted_md_files_in_that_folder(tmp_path: Path) -> None:
+    for name in ("keep.md", "stale.md", "notes.txt"):
+        (tmp_path / name).write_text("x", encoding="utf-8")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested.md").write_text("x", encoding="utf-8")
+
+    deleted = remove_stale_files(tmp_path, keep={"keep.md"})
+
+    assert deleted == 1
+    assert not (tmp_path / "stale.md").exists()
+    assert (tmp_path / "keep.md").exists()  # listed in keep
+    assert (tmp_path / "notes.txt").exists()  # not a .md file
+    assert (tmp_path / "sub" / "nested.md").exists()  # not directly in the folder

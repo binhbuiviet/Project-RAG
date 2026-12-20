@@ -40,3 +40,12 @@ def write_article(article: Article, markdown: str, out_dir: Path) -> Path:
     # Fixed encoding and "\n" line endings give identical bytes (and hashes) on Windows and Linux.
     path.write_text(build_document(article, markdown), encoding="utf-8", newline="\n")
     return path
+
+
+def remove_stale_files(out_dir: Path, keep: set[str]) -> int:
+    """Delete *.md files directly in out_dir whose name is not in keep; return the count."""
+    stale = [path for path in out_dir.glob("*.md") if path.name not in keep]
+    for path in stale:
+        logger.debug("Deleting stale file %s", path.name)
+        path.unlink()
+    return len(stale)
