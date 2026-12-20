@@ -7,13 +7,19 @@ import pytest
 from google.genai import errors
 
 from kb_sync.file_search import (
+    RETRY_ATTEMPTS,
     StoreNotFoundError,
     UploadError,
+    UploadSummary,
     build_metadata,
+    count_documents,
     get_or_create_store,
+    make_client,
     sha256_file,
+    upload_all,
     upload_document,
 )
+from kb_sync.scrape import ScrapedArticle
 from kb_sync.zendesk import Article
 
 
@@ -182,3 +188,62 @@ def test_upload_gives_up_after_the_timeout(tmp_path: Path) -> None:
     with pytest.raises(TimeoutError):
         upload_document(client, "fileSearchStores/s", path, ARTICLE, poll_seconds=0, timeout_seconds=0)
     assert client.get_calls == 0  # deadline already passed: no polling at all
+
+
+# --- make_client, count_documents, upload_all --------------------------------------------
+
+
+def test_client_retries_rate_limits() -> None:
+    client = make_client("fake-key")  # creating a client makes no network call
+    # Private attribute: there is no public getter. If an SDK upgrade breaks this, re-check.
+    assert client._api_client._http_options.retry_options.attempts == RETRY_ATTEMPTS
+
+
+def test_count_documents_adds_every_state_and_treats_missing_as_zero() -> None:
+    store = SimpleNamespace(
+        active_documents_count=5, pending_documents_count=None, failed_documents_count=2
+    )
+    client = SimpleNamespace(file_search_stores=SimpleNamespace(get=lambda *, name: store))
+    assert count_documents(client, "fileSearchStores/s") == 7
+
+
+class FakeBatchClient:
+    """Each upload finishes at once (no polling), except files named in `fail`, which raise."""
+
+    def __init__(self, fail: dict[str, Exception]) -> None:
+        self.fail = fail
+        self.uploaded_files: list[str] = []
+        self.file_search_stores = SimpleNamespace(upload_to_file_search_store=self._upload)
+
+    def _upload(self, *, file_search_store_name: str, file: Path, config: dict) -> SimpleNamespace:
+        self.uploaded_files.append(file.name)
+        if file.name in self.fail:
+            raise self.fail[file.name]
+        return done(f"{file_search_store_name}/documents/{file.stem}")
+
+
+def scraped_files(tmp_path: Path, words_per_file: list[int]) -> list[ScrapedArticle]:
+    items = []
+    for number, words in enumerate(words_per_file, start=1):
+        path = tmp_path / f"{number}.md"
+        path.write_text("word " * words, encoding="utf-8")
+        items.append(ScrapedArticle(ARTICLE, path))
+    return items
+
+
+def test_upload_all_counts_files_and_estimated_chunks(tmp_path: Path) -> None:
+    client = FakeBatchClient(fail={})
+    summary = upload_all(client, "fileSearchStores/s", scraped_files(tmp_path, [100, 600]), pause_seconds=0)
+    # 100 words -> 1 chunk; 600 words -> 2 chunks (512 + the rest, with 50 words of overlap)
+    assert summary == UploadSummary(uploaded=2, chunks=3, failed=0)
+    assert client.uploaded_files == ["1.md", "2.md"]
+
+
+def test_upload_all_skips_a_failed_file_and_keeps_going(tmp_path: Path) -> None:
+    client = FakeBatchClient(fail={
+        "1.md": api_error(429, "RESOURCE_EXHAUSTED"),  # still rate limited after the SDK retries
+        "2.md": UploadError("bad file"),
+    })
+    summary = upload_all(client, "fileSearchStores/s", scraped_files(tmp_path, [10, 10, 10]), pause_seconds=0)
+    assert summary == UploadSummary(uploaded=1, chunks=1, failed=2)
+    assert client.uploaded_files == ["1.md", "2.md", "3.md"]  # the failures did not stop the loop

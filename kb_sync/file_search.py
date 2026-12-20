@@ -3,19 +3,22 @@
 Run it on its own with:
     python -m kb_sync.file_search                 # show (or create) the store
     python -m kb_sync.file_search --upload-one    # test: upload 1 article, list it, delete it
+    python -m kb_sync.file_search --upload-all    # scrape, then upload every article (empty store only)
 """
 
 import hashlib
 import logging
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from google import genai
-from google.genai import errors
+from google.genai import errors, types
 
 from kb_sync.chunks import chunking_config, estimate_chunks
 from kb_sync.config import Config, load_config
+from kb_sync.scrape import ScrapedArticle, scrape
 from kb_sync.zendesk import Article
 
 logger = logging.getLogger(__name__)
@@ -23,6 +26,9 @@ logger = logging.getLogger(__name__)
 STORE_DISPLAY_NAME = "optibot-kb"  # a label for humans; the store's id is its `name`
 POLL_SECONDS = 2  # how often to ask whether indexing has finished
 UPLOAD_TIMEOUT_SECONDS = 300  # never wait forever for one document
+UPLOAD_PAUSE_SECONDS = 1.0  # be gentle with the rate limit between two uploads
+RETRY_ATTEMPTS = 5  # first try + 4 retries
+RETRY_INITIAL_DELAY = 5.0  # waits ~5, 10, 20, 40 s: together they outlast a per-minute quota
 
 
 class StoreNotFoundError(Exception):
@@ -33,8 +39,19 @@ class UploadError(Exception):
     """Gemini finished processing an upload but reported an error."""
 
 
+@dataclass(frozen=True)
+class UploadSummary:
+    uploaded: int
+    chunks: int  # an estimate: the API does not report how many chunks it made
+    failed: int
+
+
 def make_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key)
+    """A client that retries 429 (rate limit) and 5xx answers with exponential backoff."""
+    # Without retry_options the SDK sends every request only once. With them, each HTTP request
+    # (start upload, poll, list, delete) is retried on its own, so a retry never re-uploads a file.
+    retry = types.HttpRetryOptions(attempts=RETRY_ATTEMPTS, initial_delay=RETRY_INITIAL_DELAY)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(retry_options=retry))
 
 
 def get_or_create_store(client: genai.Client, store_name: str | None) -> str:
@@ -120,6 +137,54 @@ def upload_document(
     return operation.response.document_name
 
 
+def count_documents(client: genai.Client, store_name: str) -> int:
+    """All documents in the store: active, still indexing, or failed (missing counts are 0)."""
+    store = client.file_search_stores.get(name=store_name)
+    return sum(
+        count or 0
+        for count in (store.active_documents_count, store.pending_documents_count,
+                      store.failed_documents_count)
+    )
+
+
+def upload_all(
+    client: genai.Client,
+    store_name: str,
+    scraped: list[ScrapedArticle],
+    pause_seconds: float = UPLOAD_PAUSE_SECONDS,
+) -> UploadSummary:
+    """Upload files one at a time. A file that still fails after retries is logged and skipped."""
+    uploaded = chunks = failed = 0
+    for index, item in enumerate(scraped, start=1):
+        if index > 1:
+            time.sleep(pause_seconds)
+        try:
+            upload_document(client, store_name, item.path, item.article)
+        except (errors.APIError, UploadError, TimeoutError) as exc:
+            failed += 1
+            logger.error("Upload %d/%d failed for %s: %s", index, len(scraped), item.path.name, exc)
+            continue
+        uploaded += 1
+        chunks += estimate_chunks(item.path.read_text(encoding="utf-8"))
+        logger.info("Uploaded %d/%d %s", index, len(scraped), item.path.name)
+
+    logger.info("Uploaded %d files, ~%d chunks (estimate), %d failed", uploaded, chunks, failed)
+    return UploadSummary(uploaded, chunks, failed)
+
+
+def _upload_all_command(client: genai.Client, store_name: str, cfg: Config) -> None:
+    """Segment 11: fill an empty store. Refuses a non-empty one, which would get duplicates."""
+    existing = count_documents(client, store_name)
+    if existing:
+        sys.exit(
+            f"Store {store_name} already has {existing} documents; uploading again would duplicate "
+            "them. Leave FILE_SEARCH_STORE_NAME empty to create a new store."
+        )
+    summary = upload_all(client, store_name, scrape(cfg))
+    if summary.failed:
+        sys.exit(1)
+
+
 def _upload_one_demo(client: genai.Client, store_name: str, cfg: Config) -> None:
     """Segment 10 check: upload the newest article, show its listed metadata, then delete it."""
     from kb_sync.files import write_article  # only needed for this demo
@@ -155,3 +220,5 @@ if __name__ == "__main__":
     store_name = get_or_create_store(client, cfg.file_search_store_name)
     if "--upload-one" in sys.argv:
         _upload_one_demo(client, store_name, cfg)
+    elif "--upload-all" in sys.argv:
+        _upload_all_command(client, store_name, cfg)
