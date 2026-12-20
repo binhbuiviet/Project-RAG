@@ -238,7 +238,8 @@ def test_upload_all_counts_files_and_estimated_chunks(tmp_path: Path) -> None:
     client = FakeBatchClient(fail={})
     summary = upload_all(client, "fileSearchStores/s", scraped_files(tmp_path, [100, 600]), pause_seconds=0)
     # 100 words -> 1 chunk; 600 words -> 2 chunks (512 + the rest, with 50 words of overlap)
-    assert summary == UploadSummary(uploaded=2, chunks=3, failed=0)
+    assert summary == UploadSummary(uploaded_ids=[ARTICLE.id, ARTICLE.id], chunks=3, failed=0)
+    assert summary.uploaded == 2
     assert client.uploaded_files == ["1.md", "2.md"]
 
 
@@ -248,7 +249,7 @@ def test_upload_all_skips_a_failed_file_and_keeps_going(tmp_path: Path) -> None:
         "2.md": UploadError("bad file"),
     })
     summary = upload_all(client, "fileSearchStores/s", scraped_files(tmp_path, [10, 10, 10]), pause_seconds=0)
-    assert summary == UploadSummary(uploaded=1, chunks=1, failed=2)
+    assert summary == UploadSummary(uploaded_ids=[ARTICLE.id], chunks=1, failed=2)
     assert client.uploaded_files == ["1.md", "2.md", "3.md"]  # the failures did not stop the loop
 
 

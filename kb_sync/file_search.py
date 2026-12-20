@@ -43,9 +43,13 @@ class UploadError(Exception):
 
 @dataclass(frozen=True)
 class UploadSummary:
-    uploaded: int
+    uploaded_ids: list[int]  # articles whose upload finished, so callers know which succeeded
     chunks: int  # an estimate: the API does not report how many chunks it made
     failed: int
+
+    @property
+    def uploaded(self) -> int:
+        return len(self.uploaded_ids)
 
 
 @dataclass(frozen=True)
@@ -168,7 +172,8 @@ def upload_all(
     pause_seconds: float = UPLOAD_PAUSE_SECONDS,
 ) -> UploadSummary:
     """Upload files one at a time. A file that still fails after retries is logged and skipped."""
-    uploaded = chunks = failed = 0
+    uploaded_ids: list[int] = []
+    chunks = failed = 0
     for index, item in enumerate(scraped, start=1):
         if index > 1:
             time.sleep(pause_seconds)
@@ -178,12 +183,17 @@ def upload_all(
             failed += 1
             logger.error("Upload %d/%d failed for %s: %s", index, len(scraped), item.path.name, exc)
             continue
-        uploaded += 1
+        uploaded_ids.append(item.article.id)
         chunks += estimate_chunks(item.path.read_text(encoding="utf-8"))
         logger.info("Uploaded %d/%d %s", index, len(scraped), item.path.name)
 
-    logger.info("Uploaded %d files, ~%d chunks (estimate), %d failed", uploaded, chunks, failed)
-    return UploadSummary(uploaded, chunks, failed)
+    logger.info("Uploaded %d files, ~%d chunks (estimate), %d failed", len(uploaded_ids), chunks, failed)
+    return UploadSummary(uploaded_ids, chunks, failed)
+
+
+def delete_document(client: genai.Client, document_name: str) -> None:
+    """Delete one document; force=True also deletes its chunks (required once it has any)."""
+    client.file_search_stores.documents.delete(name=document_name, config={"force": True})
 
 
 def read_store_state(client: genai.Client, store_name: str) -> StoreState:
