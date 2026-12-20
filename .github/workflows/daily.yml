@@ -1,0 +1,44 @@
+# Daily job: re-scrape the help center and upload only new or changed articles to the
+# Gemini File Search store, in the same Docker image used locally.
+name: Daily sync
+
+on:
+  schedule:
+    - cron: "0 1 * * *"  # every day at 01:00 UTC (08:00 in Vietnam); GitHub may start it late
+  workflow_dispatch:  # adds a "Run workflow" button for manual runs
+
+permissions:
+  contents: read  # the job only reads the repository
+
+concurrency:
+  group: daily-sync  # two syncs at once on one store could upload duplicates
+  cancel-in-progress: false  # let a running sync finish; the next one waits
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120  # a full re-upload takes ~70 min; GitHub's default is 6 h
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the Docker image
+        run: docker build -t kb-sync .
+
+      - name: Run the sync job
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FILE_SEARCH_STORE_NAME: ${{ vars.FILE_SEARCH_STORE_NAME }}
+        # "-e NAME" without a value passes the runner's variable, so the key never appears in
+        # the command. Logs (stderr) show here; stdout, the JSON summary line, goes to the file.
+        run: docker run --rm -e GEMINI_API_KEY -e FILE_SEARCH_STORE_NAME kb-sync > result.json
+
+      - name: Show the result on the run page
+        if: always() && hashFiles('result.json') != ''  # also after a failed sync
+        run: |
+          cat result.json
+          {
+            echo '### Sync result'
+            echo '```json'
+            cat result.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
