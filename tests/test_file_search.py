@@ -1,11 +1,20 @@
-"""Tests for get_or_create_store with a fake client: no network, no API key."""
+"""Tests for the File Search helpers with fake clients: no network, no API key."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from google.genai import errors
 
-from kb_sync.file_search import StoreNotFoundError, get_or_create_store
+from kb_sync.file_search import (
+    StoreNotFoundError,
+    UploadError,
+    build_metadata,
+    get_or_create_store,
+    sha256_file,
+    upload_document,
+)
+from kb_sync.zendesk import Article
 
 
 class FakeStores:
@@ -84,3 +93,92 @@ def test_empty_store_with_missing_counts_is_logged_as_zero(caplog: pytest.LogCap
     with caplog.at_level("INFO"):
         get_or_create_store(fake_client(EmptyStores()), "fileSearchStores/abc")
     assert "0 active documents, 0 bytes" in caplog.text
+
+
+# --- upload_document -------------------------------------------------------------------
+
+ARTICLE = Article(
+    id=58353855836307,
+    title="How to Use Trash",
+    html_url="https://support.optisigns.com/hc/en-us/articles/58353855836307-How-to-Use-Trash",
+    updated_at="2026-12-11T18:06:45Z",
+    body_html="<p>unused</p>",
+)
+
+
+class FakeUploadClient:
+    """Fakes client.file_search_stores.upload_to_file_search_store and client.operations.get.
+
+    The upload returns a not-done operation; each operations.get call returns the next state.
+    """
+
+    def __init__(self, states: list[SimpleNamespace]) -> None:
+        self.states = states
+        self.upload_calls: list[dict] = []
+        self.get_calls = 0
+        self.file_search_stores = SimpleNamespace(upload_to_file_search_store=self._upload)
+        self.operations = SimpleNamespace(get=self._get)
+
+    def _upload(self, *, file_search_store_name: str, file: Path, config: dict) -> SimpleNamespace:
+        self.upload_calls.append({"store": file_search_store_name, "file": file, "config": config})
+        return SimpleNamespace(done=False, error=None, response=None)
+
+    def _get(self, operation: SimpleNamespace) -> SimpleNamespace:
+        self.get_calls += 1
+        return self.states.pop(0)
+
+
+def done(document_name: str = "fileSearchStores/s/documents/doc-1") -> SimpleNamespace:
+    return SimpleNamespace(done=True, error=None, response=SimpleNamespace(document_name=document_name))
+
+
+def test_sha256_file_hashes_the_exact_bytes(tmp_path: Path) -> None:
+    path = tmp_path / "a.md"
+    path.write_bytes(b"abc")
+    assert sha256_file(path) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+
+def test_build_metadata_uses_strings_only() -> None:
+    metadata = build_metadata(ARTICLE, "hash123")
+    assert metadata == [
+        {"key": "article_id", "string_value": "58353855836307"},
+        {"key": "content_hash", "string_value": "hash123"},
+        {"key": "updated_at", "string_value": "2026-12-11T18:06:45Z"},
+        {"key": "article_url", "string_value": ARTICLE.html_url},
+    ]
+
+
+def test_upload_sends_config_waits_until_done_and_returns_document_name(tmp_path: Path) -> None:
+    path = tmp_path / "58353855836307-How-to-Use-Trash.md"
+    path.write_text("# How to Use Trash\n", encoding="utf-8")
+    not_done = SimpleNamespace(done=False, error=None, response=None)
+    client = FakeUploadClient([not_done, not_done, done()])
+
+    name = upload_document(client, "fileSearchStores/s", path, ARTICLE, poll_seconds=0)
+
+    assert name == "fileSearchStores/s/documents/doc-1"
+    assert client.get_calls == 3  # polled until the third state said done
+    call = client.upload_calls[0]
+    assert call["store"] == "fileSearchStores/s" and call["file"] == path
+    config = call["config"]
+    assert config["display_name"] == "How to Use Trash"
+    assert config["mime_type"] == "text/markdown"
+    assert config["chunking_config"]["white_space_config"]["max_tokens_per_chunk"] == 512
+    assert {"key": "content_hash", "string_value": sha256_file(path)} in config["custom_metadata"]
+
+
+def test_upload_error_reported_by_the_operation_is_raised(tmp_path: Path) -> None:
+    path = tmp_path / "a.md"
+    path.write_text("x", encoding="utf-8")
+    failed = SimpleNamespace(done=True, error={"code": 3, "message": "bad file"}, response=None)
+    with pytest.raises(UploadError, match="bad file"):
+        upload_document(FakeUploadClient([failed]), "fileSearchStores/s", path, ARTICLE, poll_seconds=0)
+
+
+def test_upload_gives_up_after_the_timeout(tmp_path: Path) -> None:
+    path = tmp_path / "a.md"
+    path.write_text("x", encoding="utf-8")
+    client = FakeUploadClient([])  # never reaches done
+    with pytest.raises(TimeoutError):
+        upload_document(client, "fileSearchStores/s", path, ARTICLE, poll_seconds=0, timeout_seconds=0)
+    assert client.get_calls == 0  # deadline already passed: no polling at all
